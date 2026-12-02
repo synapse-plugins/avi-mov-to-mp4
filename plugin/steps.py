@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +14,26 @@ import ffmpeg
 
 from synapse_sdk.plugins.actions.upload.context import UploadContext
 from synapse_sdk.plugins.steps import BaseStep, StepResult
+
+
+@contextmanager
+def _local_file(path: Any, work_dir: Path) -> Iterator[Path]:
+    """Yield a local path for *path*, stream-copying a remote storage path into *work_dir*.
+
+    Remote storage paths (``SMBPath`` and other UPaths) are not ``os.PathLike``,
+    so libraries that open files by name cannot read them directly.
+    """
+    if isinstance(path, os.PathLike):
+        yield Path(path)
+        return
+    fd, name = tempfile.mkstemp(suffix=path.suffix, dir=work_dir)
+    local = Path(name)
+    try:
+        with path.open('rb') as src, os.fdopen(fd, 'wb') as dst:
+            shutil.copyfileobj(src, dst, 8 * 1024 * 1024)
+        yield local
+    finally:
+        local.unlink(missing_ok=True)
 
 
 class ConvertVideoToMp4Step(BaseStep[UploadContext]):
@@ -42,7 +65,7 @@ class ConvertVideoToMp4Step(BaseStep[UploadContext]):
             for file_path in file_group.get('files', {}).values():
                 if isinstance(file_path, list):
                     file_path = file_path[0] if file_path else None
-                if file_path and Path(file_path).suffix.lower() in self.CONVERTIBLE_EXTENSIONS:
+                if file_path and file_path.suffix.lower() in self.CONVERTIBLE_EXTENSIONS:
                     return False
         return True
 
@@ -73,7 +96,6 @@ class ConvertVideoToMp4Step(BaseStep[UploadContext]):
                         converted_files[spec_name] = file_path
                         continue
 
-                    file_path = Path(file_path)
                     if file_path.suffix.lower() not in self.CONVERTIBLE_EXTENSIONS:
                         converted_files[spec_name] = file_path
                         continue
@@ -103,9 +125,9 @@ class ConvertVideoToMp4Step(BaseStep[UploadContext]):
                         **meta,
                         'origin_file_format': next(
                             (
-                                Path(fp).suffix.lstrip('.').lower()
+                                fp.suffix.lstrip('.').lower()
                                 for fp in files_dict.values()
-                                if fp and Path(fp).suffix.lower() in self.CONVERTIBLE_EXTENSIONS
+                                if fp and fp.suffix.lower() in self.CONVERTIBLE_EXTENSIONS
                             ),
                             meta.get('origin_file_format', ''),
                         ),
@@ -152,13 +174,15 @@ class ConvertVideoToMp4Step(BaseStep[UploadContext]):
 
     def _create_temp_directory(self, context: UploadContext) -> Path:
         base = context.pathlib_cwd if context.pathlib_cwd else Path(os.getcwd())
+        if not isinstance(base, os.PathLike):
+            return Path(tempfile.mkdtemp(prefix='temp_converted_videos_'))
         temp_dir = base / 'temp_converted_videos'
         temp_dir.mkdir(parents=True, exist_ok=True)
         return temp_dir
 
     def _convert_to_mp4(
         self,
-        input_path: Path,
+        input_path: Any,
         output_dir: Path,
         crf: int,
         preset: str,
@@ -178,20 +202,21 @@ class ConvertVideoToMp4Step(BaseStep[UploadContext]):
         )
 
         try:
-            (
-                ffmpeg.input(str(input_path))
-                .output(
-                    str(output_path),
-                    vcodec='libx264',
-                    acodec='aac',
-                    crf=crf,
-                    preset=preset,
-                    movflags='faststart',
-                    **{'max_muxing_queue_size': '1024'},
+            with _local_file(input_path, output_dir) as local_input:
+                (
+                    ffmpeg.input(str(local_input))
+                    .output(
+                        str(output_path),
+                        vcodec='libx264',
+                        acodec='aac',
+                        crf=crf,
+                        preset=preset,
+                        movflags='faststart',
+                        **{'max_muxing_queue_size': '1024'},
+                    )
+                    .overwrite_output()
+                    .run(capture_stdout=True, capture_stderr=True)
                 )
-                .overwrite_output()
-                .run(capture_stdout=True, capture_stderr=True)
-            )
         except ffmpeg.Error as e:
             stderr = e.stderr.decode() if e.stderr else str(e)
             context.log(
